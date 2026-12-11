@@ -5,6 +5,7 @@ import ast
 import fcntl
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -29,6 +30,8 @@ from .follow_control import (
     FollowControl,
     open_control_socket,
 )
+from .initial_pose import InitialPose
+from .startup_feedback import StartupFeedback, StateReader
 from .telemetry import socket_default
 
 LOOPBACK = "127.0.0.1"
@@ -48,6 +51,8 @@ ROBOT = POLY / "python/scripts/launch_robot_capture.py"
 GRIPPER_PROFILE = POLY / "conf/gripper/franka_hand.yaml"
 MANAGED_GRIPPER = Path("scripts/managed_gripper.py")
 HAND_BINARY = Path(".native/franka_hand_capture_client")
+STARTUP_READER = Path(".native/read_startup_pose")
+LEADER_READER = Path("scripts/read-leader-pose.py")
 HAND_STOP_TIMEOUT = 18
 NODE = Path("teleop/experiments/launch_nodes.py")
 FOLLOW = Path(".native/follow/run_env_capture.py")
@@ -102,6 +107,8 @@ class Config:
     home: tuple[float, ...]
     socket_path: Path
     polymetis_prefix: Path | None = None
+    startup_pose_path: Path | None = None
+    startup_feedback_enabled: bool = False
 
 
 def select_leader(source: str, devices: Path) -> Path:
@@ -156,11 +163,15 @@ def config() -> Config:
     if not robot.is_file() or SHUTDOWN_FLAG not in robot.read_text():
         raise SessionError(f"required session patch is missing in {robot}; run install-session.sh")
     follow = repo / FOLLOW
-    if not follow.is_file() or "align_fr3(read_alignment," not in follow.read_text():
-        raise SessionError("paced FR3 follow entry is missing; run install-session.sh")
+    if not follow.is_file() or "episode_return.choose(" not in follow.read_text():
+        raise SessionError(
+            "FR3 follow entry with episode return is missing; run install-session.sh"
+        )
     bridge = follow.with_name("franka_capture_session_bridge.py")
-    if not bridge.is_file() or "def align_fr3(" not in bridge.read_text():
-        raise SessionError("paced FR3 bridge helper is missing; run install-session.sh")
+    if not bridge.is_file() or "class EpisodeReturn" not in bridge.read_text():
+        raise SessionError(
+            "FR3 bridge helper with episode return is missing; run install-session.sh"
+        )
     home_line = re.search(r"^rest_pose:\s*(\[[^\n]+\])\s*$", (teleop / MODEL).read_text(), re.M)
     home = ast.literal_eval(home_line[1]) if home_line else []
     if len(home) != 7 or not all(type(x) in (int, float) and math.isfinite(x) for x in home):
@@ -173,7 +184,50 @@ def config() -> Config:
     socket_path = (Path(endpoint) if endpoint else socket_default()).expanduser().absolute()
     if len(os.fsencode(socket_path)) >= 108:
         raise SessionError("telemetry socket path is too long")
-    return Config(repo, teleop, conda, serial, port, tuple(home), socket_path, prefix)
+    startup_mode = os.environ.get("FRANKA_CAPTURE_HOME_FROM_INITIAL_POSE", "0")
+    if startup_mode not in ("0", "1"):
+        raise SessionError("FRANKA_CAPTURE_HOME_FROM_INITIAL_POSE must be 0 or 1")
+    startup_pose_path = None
+    if startup_mode == "1":
+        startup_pose_path = (
+            Path(os.environ.get("FRANKA_CAPTURE_INITIAL_POSE_FILE") or "config/initial_pose.json")
+            .expanduser()
+            .resolve()
+        )
+    feedback_mode = os.environ.get("FRANKA_CAPTURE_STARTUP_FEEDBACK", "0")
+    if feedback_mode not in ("0", "1"):
+        raise SessionError("FRANKA_CAPTURE_STARTUP_FEEDBACK must be 0 or 1")
+    if feedback_mode == "1" and not os.access(repo / STARTUP_READER, os.X_OK):
+        raise SessionError("read-only startup client is missing; run build-startup-feedback.sh")
+    cfg = Config(
+        repo,
+        teleop,
+        conda,
+        serial,
+        port,
+        tuple(home),
+        socket_path,
+        prefix,
+        startup_pose_path,
+        feedback_mode == "1",
+    )
+    configured_startup_pose(cfg)
+    return cfg
+
+
+def configured_startup_pose(cfg: Config) -> tuple[float, ...]:
+    """Read the site-local demonstration pose when selected for homing."""
+    if cfg.startup_pose_path is None:
+        return cfg.home
+    try:
+        pose = InitialPose.load(cfg.startup_pose_path)
+    except (OSError, ValueError) as exc:
+        raise SessionError(f"Cannot read the demonstration start pose: {exc}") from exc
+    if pose is None:
+        raise SessionError(
+            f"Save an initial pose in {cfg.startup_pose_path} before starting follow"
+        )
+    return pose.joints_rad
 
 
 def check_ports(port: int, *, include_capture: bool = True) -> None:
@@ -228,7 +282,9 @@ def conda_command(cfg: Config, *argv: str) -> list[str]:
     ]
 
 
-def robot_command(cfg: Config, stage: str) -> list[str]:
+def robot_command(
+    cfg: Config, stage: str, *, startup_pose: tuple[float, ...] | None = None
+) -> list[str]:
     if stage == "robot":
         args = [
             str(cfg.teleop / ROBOT),
@@ -237,6 +293,8 @@ def robot_command(cfg: Config, stage: str) -> list[str]:
             f"ip={LOOPBACK}",
             f"port={ROBOT_PORT}",
         ]
+        if startup_pose is not None:
+            args.append("robot_model.rest_pose=" + json.dumps(startup_pose, separators=(",", ":")))
     elif stage == "gripper":
         args = [
             str(cfg.repo / MANAGED_GRIPPER),
@@ -529,7 +587,13 @@ def fresh_telemetry(port: int, since: float) -> bool:
     )
 
 
-def run_follow(cfg: Config, logs: Path, attempt: FollowAttempt) -> None:
+def run_follow(
+    cfg: Config,
+    logs: Path,
+    attempt: FollowAttempt,
+    *,
+    return_request: Path | None = None,
+) -> None:
     children: Children = []
     cwd = cfg.teleop / POLY / "python/polymetis"
     follow_spawn_time = 0.0
@@ -563,8 +627,14 @@ def run_follow(cfg: Config, logs: Path, attempt: FollowAttempt) -> None:
             )
             if role == "follow":
                 follow_spawn_time = time.monotonic()
-            argv = robot_command(cfg, role)
+            argv = (
+                robot_command(cfg, role, startup_pose=attempt.startup_pose)
+                if role == "robot" and attempt.startup_pose is not None
+                else robot_command(cfg, role)
+            )
             env = {"FRANKA_CAPTURE_SOCKET": str(cfg.socket_path)} if role == "follow" else None
+            if env is not None and return_request is not None:
+                env["FRANKA_CAPTURE_RETURN_REQUEST"] = str(return_request)
             attempt.launch(partial(spawn, children, role, argv, logs, directory, extra_env=env))
             wait_ready(children, name, seconds, ready, role=role, logs=logs, attempt=attempt)
         attempt.report(
@@ -590,8 +660,33 @@ def run_follow(cfg: Config, logs: Path, attempt: FollowAttempt) -> None:
 
 
 def show_target(cfg: Config) -> None:
-    angles = ", ".join(f"{math.degrees(q):.1f}°" for q in cfg.home)
-    print(f"Starting follow moves the FR3 to home [{angles}] and opens the gripper (90 mm).")
+    angles = ", ".join(f"{math.degrees(q):.1f}°" for q in configured_startup_pose(cfg))
+    source = "the demonstration start pose" if cfg.startup_pose_path else "home"
+    print(f"Starting follow moves the FR3 to {source} [{angles}] and opens the gripper (90 mm).")
+
+
+def startup_feedback(cfg: Config, logs: Path) -> StartupFeedback:
+    def address(path: Path) -> str:
+        match = re.search(r"^\s*robot_ip:\s*[\"']?([0-9.]+)", path.read_text(), re.M)
+        if match is None:
+            raise SessionError(f"no robot_ip configured in {path}")
+        return str(ipaddress.IPv4Address(match[1]))
+
+    arm = cfg.teleop / POLY / "conf/robot_client/franka_hardware.yaml"
+    hand = cfg.teleop / GRIPPER_PROFILE
+    leader = conda_command(
+        cfg,
+        "python",
+        "-c",
+        'import runpy, sys; runpy.run_path(sys.argv.pop(1), run_name="__main__")',
+        str(cfg.repo / LEADER_READER),
+        str(cfg.serial),
+    )
+    follower = [str(cfg.repo / STARTUP_READER), address(arm), address(hand)]
+    return StartupFeedback(
+        StateReader(leader, cfg.teleop, logs / "startup-leader.log", 8),
+        StateReader(follower, cfg.repo, logs / "startup-follower.log", 9),
+    )
 
 
 def operator_loop(
@@ -605,6 +700,7 @@ def operator_loop(
             (permission.set if sudo_ready() else permission.clear)()
             renewal = time.monotonic() + SUDO_RENEW_SECONDS
         state = control.status()
+        state.pop("startup_feedback", None)
         if state != previous_state:
             log = f" Log: {state['log_path']}" if "log_path" in state else ""
             print(f"Follow {state['phase']}: {state['detail']}{log}", flush=True)
@@ -623,16 +719,23 @@ def run(cfg: Config, logs: Path) -> None:
     if acquire_system_permission():
         permission.set()
 
+    return_request = logs / "return-request.json"
+
     def workflow(attempt: FollowAttempt) -> None:
         follow_logs = Path(tempfile.mkdtemp(prefix="follow-", dir=logs))
-        run_follow(cfg, follow_logs, attempt)
+        run_follow(cfg, follow_logs, attempt, return_request=return_request)
 
+    feedback = startup_feedback(cfg, logs) if cfg.startup_feedback_enabled else None
     control = FollowControl(
         workflow,
         permission_ready=permission.is_set,
         home_degrees=tuple(round(math.degrees(q), 1) for q in cfg.home),
+        startup_pose=(lambda: configured_startup_pose(cfg)) if cfg.startup_pose_path else None,
+        startup_feedback=feedback,
     )
     try:
+        if feedback is not None:
+            feedback.start()
         with open_control_socket(cfg.socket_path.parent, control) as endpoint:
             spawn(
                 recorder,
@@ -643,6 +746,7 @@ def run(cfg: Config, logs: Path) -> None:
                 extra_env={
                     FOLLOW_SOCKET_ENV: str(endpoint),
                     "FRANKA_CAPTURE_SOCKET": str(cfg.socket_path),
+                    "FRANKA_CAPTURE_RETURN_REQUEST": str(return_request),
                 },
             )
             wait_ready(

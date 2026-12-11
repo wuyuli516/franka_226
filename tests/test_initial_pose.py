@@ -1,0 +1,145 @@
+import json
+import time
+from dataclasses import replace
+
+import pytest
+
+from franka_capture.bridge import EpisodeReturn
+from franka_capture.initial_pose import HOLD_NS, InitialPose, InitialPoseGate
+from franka_capture.telemetry import Cycle
+
+EPOCH = "a" * 32
+REQUEST = "b" * 32
+TICK_NS = 50_000_000
+
+
+def feedback(at, joints=0.0, opening=0.8, seq=0):
+    return Cycle(EPOCH, seq, at, at, (joints,) * 7 + (opening,), (0.0,) * 8)
+
+
+def test_start_pose_gate_uses_continuous_measured_joint_and_gripper_feedback(tmp_path):
+    path = tmp_path / "initial_pose.json"
+    gate = InitialPoseGate(path, tmp_path / "request.json")
+    now = time.monotonic_ns()
+    initial = feedback(now)
+    gate.save(initial)
+    assert InitialPose.load(path) == InitialPose((0.0,) * 7, initial.state[-1])
+    gate.ingest(initial, False)
+    assert not gate.status(initial, True)["ready"]
+    moved = feedback(now + HOLD_NS, joints=0.1, seq=1)
+    gate.ingest(moved, True)
+    assert not gate.status(moved, True)["ready"]
+    back = feedback(now + HOLD_NS + TICK_NS, seq=2)
+    gate.ingest(back, True)
+    after = feedback(back.observed_ns + HOLD_NS, seq=8)
+    gate.ingest(after, True)
+    assert gate.status(after, True)["ready"]
+    assert not gate.status(after, False)["ready"]
+    gripper_changed = feedback(after.observed_ns + TICK_NS, opening=0.3, seq=9)
+    gate.ingest(gripper_changed, True)
+    assert not gate.status(gripper_changed, True)["ready"]
+
+    gate.episode_finished(False, gripper_changed, now)
+    assert not (tmp_path / "request.json").exists()
+    gate.episode_finished(True, gripper_changed, time.monotonic_ns())
+    request = json.loads((tmp_path / "request.json").read_text())
+    assert request["epoch"] == EPOCH
+    assert request["joints_rad"] == [0.0] * 7
+    assert gate.status(gripper_changed, True)["return_phase"] == "pending"
+    ack = replace(gripper_changed, return_status=(request["id"], "returning", ""))
+    assert not gate.status(ack, True)["ready"]
+
+
+def test_return_keeps_gripper_and_waits_for_leader(tmp_path):
+    mailbox = tmp_path / "request.json"
+    now = time.monotonic_ns()
+    mailbox.write_text(
+        json.dumps(
+            {
+                "id": REQUEST,
+                "epoch": EPOCH,
+                "expires_ns": now + 1_000_000_000,
+                "joints_rad": [0.10] * 7,
+            }
+        )
+    )
+    track = EpisodeReturn(mailbox, EPOCH)
+    previous = [0.0] * 7 + [0.85]
+    measured = [0.0] * 7 + [0.60]
+    leader = [-0.2] * 7 + [0.0]
+    for _ in range(28):
+        command = track.choose(leader, measured, previous, now_ns=now)
+        assert command[-1] == 0.85
+        assert max(abs(a - b) for a, b in zip(command[:7], previous[:7], strict=True)) <= 0.012501
+        measured, previous = command[:7] + [0.60], command
+        now += TICK_NS
+    assert track.phase == "awaiting_leader"
+    assert measured[:7] == pytest.approx([0.10] * 7)
+    diagnosis = track.status[3]
+    assert diagnosis["target_rad"] == pytest.approx([-0.30] * 7)
+    assert diagnosis["follower_rad"] == pytest.approx([-0.30] * 7)
+    assert diagnosis["opening"] == pytest.approx(0.85)
+    for _ in range(3):
+        command = track.choose([0.10] * 7 + [0.85], measured, previous, now_ns=now)
+        now += TICK_NS
+    assert command == pytest.approx([0.10] * 7 + [0.85])
+    assert track.phase == "idle"
+
+
+def test_return_rejects_distant_target_and_another_follow_epoch(tmp_path):
+    mailbox = tmp_path / "request.json"
+    now = time.monotonic_ns()
+    request = {
+        "id": REQUEST,
+        "epoch": "c" * 32,
+        "expires_ns": now + 1_000_000_000,
+        "joints_rad": [1.0] * 7,
+    }
+    mailbox.write_text(json.dumps(request))
+    track = EpisodeReturn(mailbox, EPOCH)
+    command = [0.0] * 8
+    assert track.choose(command, command, command, now_ns=now) == command
+    assert track.status is None
+    mailbox.write_text(json.dumps({**request, "epoch": EPOCH}))
+    assert track.choose(command, command, command, now_ns=now + TICK_NS) == command
+    assert track.status[0] == REQUEST and "J1" in track.status[2] and "45.8°" in track.status[2]
+
+
+def test_return_progress_is_not_persisted_in_robot_rows():
+    cycle = feedback(time.monotonic_ns())
+    row = cycle.row()
+    decoded = Cycle.decode(json.dumps({**row, "return_status": [REQUEST, "idle", ""]}).encode())
+    assert decoded.return_status == (REQUEST, "idle", "")
+    assert decoded.row() == row
+
+
+def test_leader_alignment_reports_the_differences_that_gate_recording(tmp_path):
+    path = tmp_path / "pose.json"
+    path.write_text(json.dumps({"joints_rad": [0] * 7, "gripper_open_m": 0.072}))
+    gate = InitialPoseGate(path, tmp_path / "request.json")
+    now = time.monotonic_ns()
+    cycle = feedback(now)
+    gate.episode_finished(True, cycle, now)
+    progress = [
+        gate.request_id,
+        "awaiting_leader",
+        "",
+        {
+            "target_rad": [0.0, -0.12, 0.004, 0, 0, 0, 0],
+            "follower_rad": [0.0, -0.10, 0.06, 0, 0, 0, 0],
+            "opening": 0.2,
+            "tolerance": 0.05,
+        },
+    ]
+    row = cycle.row()
+    measured = Cycle.decode(json.dumps({**row, "return_status": progress}).encode())
+    assert measured.row() == row
+    status = gate.status(measured, True)
+    report = status["leader_alignment"]
+    assert not status["ready"]
+    assert [i + 1 for i, j in enumerate(report["joints"]) if not j["aligned"]] == [2, 3]
+    assert report["joints"][1]["target_deg"] == pytest.approx(-6.87549)
+    assert report["joints"][2]["follower_deg"] == pytest.approx(3.43775)
+    assert report["gripper_error_pp"] == pytest.approx(20)
+    assert not report["gripper_aligned"]
+    assert gate.status(measured, False)["leader_alignment"] is None

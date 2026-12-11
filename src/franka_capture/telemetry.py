@@ -9,7 +9,7 @@ import re
 import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 PACKET_LIMIT = 4096
@@ -32,6 +32,56 @@ def _vector(value: object) -> tuple[float, ...]:
 
 
 @dataclass(frozen=True)
+class LeaderAlignment:
+    target_rad: tuple[float, ...]
+    follower_rad: tuple[float, ...]
+    opening: float
+    tolerance: float
+
+    @classmethod
+    def from_wire(cls, value: object) -> LeaderAlignment:
+        if not isinstance(value, dict) or set(value) != {
+            "target_rad",
+            "follower_rad",
+            "opening",
+            "tolerance",
+        }:
+            raise ValueError("invalid leader alignment feedback")
+        target, follower = value["target_rad"], value["follower_rad"]
+        opening, tolerance = value["opening"], value["tolerance"]
+        if (
+            not isinstance(target, list)
+            or not isinstance(follower, list)
+            or len(target) != 7
+            or len(follower) != 7
+            or not all(
+                type(x) in (int, float) and math.isfinite(x)
+                for x in [*target, *follower, opening, tolerance]
+            )
+            or not 0 < tolerance <= 1
+            or not -1 <= opening <= 1
+        ):
+            raise ValueError("invalid leader alignment feedback")
+        return cls(tuple(target), tuple(follower), opening, tolerance)
+
+    def display(self) -> dict:
+        return {
+            "joints": [
+                {
+                    "target_deg": math.degrees(target),
+                    "follower_deg": math.degrees(follower),
+                    "aligned": max(abs(target), abs(follower)) <= self.tolerance,
+                }
+                for target, follower in zip(self.target_rad, self.follower_rad, strict=True)
+            ],
+            "gripper_error_pp": self.opening * 100,
+            "gripper_aligned": abs(self.opening) <= self.tolerance,
+            "joint_tolerance_deg": math.degrees(self.tolerance),
+            "gripper_tolerance_pp": self.tolerance * 100,
+        }
+
+
+@dataclass(frozen=True)
 class Cycle:
     epoch: str
     seq: int
@@ -39,6 +89,8 @@ class Cycle:
     command_ns: int
     feedback: tuple[float, ...]
     requested: tuple[float, ...]
+    return_status: tuple[str, str, str] | None = None
+    leader_alignment: LeaderAlignment | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.epoch, str) or not re.fullmatch(r"[0-9a-f]{32}", self.epoch):
@@ -63,7 +115,10 @@ class Cycle:
         return self.requested[:7] + (MAX_OPEN_M * (1 - self.requested[-1]),)
 
     def row(self) -> dict:
-        return {"v": 1, **asdict(self)}
+        row = asdict(self)
+        row.pop("return_status")
+        row.pop("leader_alignment")
+        return {"v": 1, **row}
 
     @classmethod
     def from_row(cls, row: object) -> Cycle:
@@ -78,7 +133,23 @@ class Cycle:
     def decode(cls, packet: bytes) -> Cycle:
         if not packet or len(packet) > PACKET_LIMIT:
             raise ValueError("invalid telemetry packet size")
-        return cls.from_row(json.loads(packet))
+        row = json.loads(packet)
+        if not isinstance(row, dict) or "return_status" not in row:
+            return cls.from_row(row)
+        progress = row.pop("return_status")
+        if (
+            not isinstance(progress, list)
+            or len(progress) not in (3, 4)
+            or not all(isinstance(x, str) for x in progress[:3])
+            or not re.fullmatch(r"[0-9a-f]{32}", progress[0])
+            or progress[1] not in ("idle", "returning", "awaiting_leader")
+            or (len(progress) == 4 and progress[1] != "awaiting_leader")
+        ):
+            raise ValueError("invalid automatic return status")
+        alignment = LeaderAlignment.from_wire(progress[3]) if len(progress) == 4 else None
+        return replace(
+            cls.from_row(row), return_status=tuple(progress[:3]), leader_alignment=alignment
+        )
 
 
 @contextmanager

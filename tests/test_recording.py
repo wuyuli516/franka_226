@@ -94,6 +94,34 @@ def test_discard_retains_audit_without_publishing(capture):
         read_episode(path)
 
 
+def test_initial_pose_requires_confirmation_and_discard_requests_return(tmp_path):
+    config = tmp_path / "pose.json"
+    mailbox = tmp_path / "return.json"
+    with running_capture(
+        tmp_path,
+        make_camera(tmp_path, simulate=True),
+        initial_pose_file=config,
+        return_request_file=mailbox,
+    ) as (collector, _):
+        collector.edit_initial_pose("start")
+        assert not config.exists()
+        with pytest.raises(CaptureError, match="cancel"):
+            collector.start("pick")
+        collector.edit_initial_pose("cancel")
+        assert not config.exists()
+        collector.edit_initial_pose("start")
+        collector.edit_initial_pose("confirm")
+        assert config.is_file()
+        deadline = time.monotonic() + 2
+        while not collector.status()["ready"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        collector.start("pick")
+        time.sleep(0.12)
+        assert collector.finish("discard")["result"] == "discarded"
+        assert json.loads(mailbox.read_text())["joints_rad"] == [0.2] * 7
+
+
 def test_stop_of_telemetry_fails_the_current_episode(capture):
     collector, stop = capture
     collector.start("loss")

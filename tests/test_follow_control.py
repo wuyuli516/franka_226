@@ -90,3 +90,26 @@ def test_wire_endpoint_is_private_and_rejects_unsupported_requests(tmp_path):
             assert b"invalid" in conn.recv(1024)
         assert FollowClient(path).status()["phase"] == "idle"
     assert not path.exists()
+
+
+def test_demonstration_startup_pose_is_frozen_for_each_follow_attempt():
+    current = [(0.1,) * 7]
+    entered = Event()
+    captured = []
+
+    def workflow(attempt):
+        captured.append(attempt.startup_pose)
+        entered.set()
+        attempt.cancelled.wait(2)
+
+    with FollowControl(
+        workflow, permission_ready=lambda: True, startup_pose=lambda: current[0]
+    ) as control:
+        assert control.status()["home_source"] == "demonstration"
+        assert control.status()["home_degrees"] == [5.7] * 7
+        control.start(motion_confirmed=True)
+        assert entered.wait(1)
+        current[0] = (0.3,) * 7
+        assert control.status()["home_degrees"] == [5.7] * 7
+        assert captured == [(0.1,) * 7]
+    assert control.status()["home_degrees"] == [17.2] * 7

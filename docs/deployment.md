@@ -48,6 +48,7 @@ test -e config/site.env || cp scripts/site.env.example config/site.env
 | `FRANKA_CAPTURE_DATA_ROOT` | 原始回合目录，默认 `data/raw` |
 | `FRANKA_CAPTURE_DATASET_ROOT` | 转换结果与 ZIP 的存放目录，默认在原始目录旁的 `lerobot` 目录。例如 `data/raw` 对应 `data/lerobot` |
 | `FRANKA_CAPTURE_HTTP_PORT` | 环回网页端口，默认 8078 |
+| `FRANKA_CAPTURE_INITIAL_POSE_FILE` | 可选的示范起始位文件，真机默认使用 `config/initial_pose.json` |
 | `FRANKA_CAPTURE_CONTROL_REVISION` | 实际跟随版本或站点校验 ID |
 | `FRANKA_CAPTURE_STALE_MS`、`FRANKA_CAPTURE_MAX_SKEW_MS` | 遥测过期和相机/遥测配对窗口，默认 350 ms 和 35 ms |
 | `FRANKA_CAPTURE_MIN_FREE_MB`、`FRANKA_CAPTURE_MAX_SECONDS` | 录制磁盘空间阈值和回合时长上限，默认 1024 MB 和 300 秒 |
@@ -59,6 +60,8 @@ test -e config/site.env || cp scripts/site.env.example config/site.env
 ```bash
 ./scripts/start-capture.sh
 ```
+
+网页显示原始录制目录和默认 LeRobot 导出目录。在「导出保存位置」输入控制节点上的绝对路径并点「应用导出目录」，用于之后的转换和 ZIP。该设置跨重启保留。此前导出的数据仍可在列表下载。录制或转换期间请等任务结束再修改。
 
 留着启动终端。程序打印实际网页 URL，始终只监听工控机的 `127.0.0.1`。在另一台电脑
 的另一个终端运行以下命令，并将 `user@controller` 换成该站点的 SSH 登录目标。如更改了
@@ -156,6 +159,20 @@ python3 scripts/build-managed-gripper.py \
    的夹爪初始化保持不变。若日志报告未确认断开，先排查 `gripper.log`，不要直接重启跟随。
 4. 遇到失败查看终端上报出的日志路径。日志包含各阶段输出。要回退，退出一键会话后，
    使用原来的 1–4 和 `start-capture.sh`，不需要还原任何控制文件或迁移数据。
+
+### 启动前检查主从偏差
+
+工位可开启 `FRANKA_CAPTURE_STARTUP_FEEDBACK=1`。用 `bash scripts/build-startup-feedback.sh /path/to/libfranka` 生成从臂只读探针。该功能使用现场 Polymetis 环境里的 Dynamixel SDK，以只读方式取得主臂各轴和手柄数据。允许启动前，网页显示“小主臂对启动目标”和“小主臂对当前大臂”两行偏差。判断启动后能否对齐时看第一行，因为从臂会先去启动目标。夹爪偏差以归一化开度的百分点表示。
+
+点「启动跟随」后会先关闭这两条只读连接，再启动原有控制链。停止跟随并正常释放驱动后，网页恢复启动前的读数。
+
+### 示范起始位和保存后回位
+
+在「示范起始位」区域点「开始设置 Initial Pose」，遥操摆稳从臂，再点「确定 Initial Pose」。实测七关节角和夹爪开口会替换现场配置文件里的旧值。取消设置会保留旧值。已有起始位时，网页显示各维偏差。每个关节在 0.05 rad（约 2.9°）以内、夹爪在 5 mm 以内，持续至少 0.3 秒后才允许点击「开始录制」。首次部署没有起始位文件时，保留原有录制流程。
+
+使用一键跟随会话时，「保存」在成功落盘后请求自动回位，「丢弃」在成功结束回合后也请求自动回位。系统中止或落盘失败时不会请求回位。回位只改变七个关节，沿用保存时的夹爪命令。到位后从臂保持，现场操作者把主臂关节和夹爪命令对齐后恢复跟随，再整理桌面和夹爪并开始下一条。等待对齐时，网页显示主臂各关节相对回位目标的实时偏差和夹爪手柄的开度偏差，并标记超出容差的项。回位使用现有的关节步幅和跟踪偏差限制。如果任一关节离起始角超过 0.8 rad（约 45.8°），网页会显示相差最大的关节及偏差。验证时先以空夹爪和无遮挡路径做短行程单回合测试，发现超范围时由操作者遥操回位。
+
+示范起始位文件由现场维护，`scripts/install-session.sh` 会把回位逻辑装进专用跟随入口。默认使用 Polymetis 的 `rest_pose` 作为启动跟随时的回零位。现场配置设定 `FRANKA_CAPTURE_HOME_FROM_INITIAL_POSE=1` 后，「启动跟随」也使用网页上显示的示范关节角；每次启动读取最新保存值，并只覆盖本次驱动配置。开始前请按网页显示的目标核对工作区和主臂。夹爪仍按工位的启动流程打开。仅启动采集服务时可保存和检查示范起始位，自动回位由一键跟随会话提供。
 
 ## 5. 现场验收与回退
 

@@ -6,6 +6,7 @@ data/
 dist/
 .env
 config/site.env
+/config/initial_pose.json
 .run/
 
 /.runtime/

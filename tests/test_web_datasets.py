@@ -15,6 +15,17 @@ class DatasetStub:
         self._archive = archive
         self.job = {"state": "idle", "id": None, "error": None}
         self.phase = "idle"
+        self.paths = {
+            "raw": "/capture/raw",
+            "default": "/capture/lerobot",
+            "current": "/capture/lerobot",
+        }
+
+    def set_output_root(self, directory):
+        if not isinstance(directory, str) or not directory.startswith("/"):
+            raise ValueError("enter an absolute directory")
+        self.paths["current"] = directory
+        return dict(self.paths)
 
     def catalog(self):
         return {
@@ -34,6 +45,7 @@ class DatasetStub:
                 }
             ],
             "job": self.job,
+            "paths": dict(self.paths),
             "available": True,
         }
 
@@ -134,6 +146,15 @@ def test_catalog_and_export_job_for_multiple_episodes(http):
     assert status == 202
     assert job == {"state": "running", "id": "queued-dataset", "error": None}
     assert request(http, "GET", "/api/datasets")[2]["job"] == job
+
+
+def test_output_directory_routes_show_default_and_update_destination(http):
+    original = request(http, "GET", "/api/datasets")[2]["paths"]
+    assert original["current"] == original["default"]
+    assert request(http, "POST", "/api/dataset/output", {"directory": "relative"})[0] == 400
+    status, _, paths = request(http, "POST", "/api/dataset/output", {"directory": "/mnt/lerobot"})
+    assert status == 200 and paths["current"] == "/mnt/lerobot"
+    assert request(http, "GET", "/api/datasets")[2]["paths"] == paths
 
 
 def test_recording_and_second_export_use_dataset_interlock(http):

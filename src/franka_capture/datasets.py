@@ -37,11 +37,29 @@ def _object(root: Path, name: str) -> dict:
 class DatasetService:
     def __init__(self, collector: Collector, root: Path):
         self.collector = collector
-        self.root = root.expanduser().resolve()
         raw = self.collector.root
-        if self.root.is_relative_to(raw) or raw.is_relative_to(self.root):
-            raise ValueError("raw and dataset directories must not overlap")
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.default_root = self._validate_output_root(root.expanduser().absolute())
+        self._output_path = raw / ".dataset-output.json"
+        self.root = self.default_root
+        self._output_roots = [self.default_root]
+        if self._output_path.exists() or self._output_path.is_symlink():
+            settings = _object(raw, self._output_path.name)
+            known = settings.get("roots")
+            current = settings.get("current")
+            if (
+                not isinstance(current, str)
+                or not isinstance(known, list)
+                or current not in known
+                or not all(isinstance(path, str) for path in known)
+            ):
+                raise ValueError("invalid dataset output settings")
+            self.root = self._validate_output_root(Path(current))
+            self._output_roots = list(
+                dict.fromkeys(
+                    [self.default_root, *(self._validate_output_root(Path(path)) for path in known)]
+                )
+            )
+        self._prepare_output_root(self.root)
         self.available = importlib.util.find_spec("lerobot") is not None
         self._lock = threading.RLock()
         self._process: subprocess.Popen | None = None
@@ -50,6 +68,47 @@ class DatasetService:
         self._job: dict = {"state": "idle", "id": None, "error": None}
         self._batch_path = raw / ".dataset-batch.json"
         self._batch = self._restore_batch()
+
+    def _validate_output_root(self, path: Path) -> Path:
+        if not path.is_absolute():
+            raise ValueError("dataset output directory must be an absolute path")
+        resolved = path.resolve()
+        raw = self.collector.root
+        if resolved.is_relative_to(raw) or raw.is_relative_to(resolved):
+            raise ValueError("raw and dataset directories must not overlap")
+        return resolved
+
+    @staticmethod
+    def _prepare_output_root(path: Path) -> None:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not os.access(path, os.W_OK | os.X_OK):
+            raise PermissionError(f"dataset output directory is not writable: {path}")
+
+    def output_paths(self) -> dict:
+        return {
+            "raw": str(self.collector.root),
+            "default": str(self.default_root),
+            "current": str(self.root),
+        }
+
+    def set_output_root(self, directory: str) -> dict:
+        """Select a server directory for subsequent exports and keep previous archives visible."""
+        if not isinstance(directory, str) or not directory.strip() or "\x00" in directory:
+            raise ValueError("enter an absolute dataset output directory")
+        with self._lock:
+            self._reap()
+            self._reconcile_batch()
+            if self._closed:
+                raise CaptureError("capture service is shutting down")
+            if self._process is not None or self.collector.status()["phase"] != "idle":
+                raise CaptureError("finish recording and conversion before changing the output")
+            root = self._validate_output_root(Path(directory.strip()))
+            self._prepare_output_root(root)
+            roots = list(dict.fromkeys([*self._output_roots, root]))
+            atomic_json(self._output_path, {"current": str(root), "roots": list(map(str, roots))})
+            self.root = root
+            self._output_roots = roots
+            return self.output_paths()
 
     def _restore_batch(self) -> dict | None:
         if not self._batch_path.exists() and not self._batch_path.is_symlink():
@@ -99,7 +158,7 @@ class DatasetService:
         queued = batch["export_id"]
         if queued is not None:
             try:
-                self._dataset(queued)
+                self._find_dataset(queued)
             except FileNotFoundError:
                 running = self._process is not None and self._job["id"] == queued
                 if not running:
@@ -182,6 +241,14 @@ class DatasetService:
             raise FileNotFoundError("dataset not found") from exc
         return archive, fields
 
+    def _find_dataset(self, identifier: str) -> tuple[Path, dict]:
+        for parent in self._output_roots:
+            try:
+                return self._dataset(identifier, parent)
+            except FileNotFoundError:
+                continue
+        raise FileNotFoundError("dataset not found")
+
     def _reap(self) -> None:
         if self._process is None:
             return
@@ -227,16 +294,25 @@ class DatasetService:
                         episodes.append(self._episode(name.name)[1])
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
-            for name in sorted(self.root.iterdir(), reverse=True):
-                if DATASET_ID.fullmatch(name.name):
+            for parent in self._output_roots:
+                try:
+                    entries = list(parent.iterdir())
+                except OSError:
+                    continue
+                for name in entries:
+                    if not DATASET_ID.fullmatch(name.name):
+                        continue
                     try:
-                        finished.append(self._dataset(name.name)[1])
+                        fields = self._dataset(name.name, parent)[1]
                     except FileNotFoundError:
                         continue
+                    finished.append({**fields, "directory": str(name)})
+            finished.sort(key=lambda item: item["id"], reverse=True)
             return {
                 "episodes": episodes,
                 "datasets": finished,
                 "job": dict(self._job),
+                "paths": self.output_paths(),
                 "available": self.available,
                 "batch": (
                     {**self._batch, "episodes": list(self._batch["episodes"])}
@@ -247,7 +323,7 @@ class DatasetService:
 
     def archive(self, identifier: str) -> Path:
         with self._lock:
-            return self._dataset(identifier)[0]
+            return self._find_dataset(identifier)[0]
 
     def start_recording(self, task: str) -> dict:
         with self._lock:

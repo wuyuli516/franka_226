@@ -19,6 +19,7 @@ from uuid import uuid4
 from camera_realsense_d435i.manager import CaptureManager
 
 from .episode import DUAL_ALIGNMENT, FORMAT, FORMAT_MULTI, analyze, atomic_json, camera_directories
+from .initial_pose import InitialPoseGate
 from .telemetry import JOINT_NAMES, MAX_OPEN_M, Cycle
 
 
@@ -50,6 +51,8 @@ class Collector:
         max_skew_ms: int = 35,
         max_seconds: int = 300,
         control_revision: str = "unspecified",
+        initial_pose_file: Path | None = None,
+        return_request_file: Path | None = None,
     ):
         if (
             not 0 <= min_free_mb <= 10_000_000
@@ -81,6 +84,7 @@ class Collector:
         self._last_robot: Cycle | None = None
         self._robot_stamps: deque[int] = deque(maxlen=4096)
         self._last_result: dict | None = None
+        self._initial_pose = InitialPoseGate(initial_pose_file, return_request_file)
 
     def ingest(self, cycle: Cycle) -> None:
         now = time.monotonic_ns()
@@ -98,6 +102,13 @@ class Collector:
                 self._robot_stamps.clear()
             self._robot_stamps.append(cycle.command_ns)
             self._last_robot = cycle
+            self._initial_pose.ingest(
+                cycle,
+                last is not None
+                and cycle.epoch == last.epoch
+                and cycle.seq == last.seq + 1
+                and 0 < cycle.observed_ns - last.observed_ns <= self.stale_ns,
+            )
             if not active or not active.receiving or active.error:
                 return
             if cycle.command_ns < active.manifest["start_ns"]:
@@ -166,12 +177,15 @@ class Collector:
                 else None
             )
             active = self._active
+            initial_pose = self._initial_pose.status(last_robot, robot_ok)
             return {
+                "initial_pose": initial_pose,
                 "simulated": self.simulated,
                 "phase": ("recording" if active.receiving else "finishing") if active else "idle",
                 "ready": (
                     not active
                     and robot_ok
+                    and initial_pose["ready"]
                     and cam_ok
                     and self._disk_ok()
                     and not writer_states.intersection(("recording", "stopping"))
@@ -194,6 +208,27 @@ class Collector:
                 "last": self._last_result,
             }
 
+    def edit_initial_pose(self, operation: str) -> dict:
+        """Open setup, confirm fresh feedback, or cancel without replacing the reference."""
+        if operation not in ("start", "confirm", "cancel"):
+            raise ValueError("invalid initial pose operation")
+        with self._operator, self._data:
+            status = self.status()
+            pose = status["initial_pose"]
+            if not pose["available"] or status["phase"] != "idle":
+                raise CaptureError("finish the current recording before setting the initial pose")
+            if pose["return_phase"] in ("pending", "returning", "awaiting_leader"):
+                raise CaptureError("wait for the return and leader alignment to finish")
+            if operation == "confirm":
+                if not pose["editing"]:
+                    raise CaptureError("start initial pose setup before confirming")
+                if not status["robot_fresh"] or self._last_robot is None:
+                    raise CaptureError("fresh robot feedback is required to set the initial pose")
+                self._initial_pose.save(self._last_robot)
+            else:
+                self._initial_pose.editing = operation == "start"
+            return self.status()
+
     def start(self, task: str) -> dict:
         if not isinstance(task, str) or not 1 <= len(task.strip()) <= 160:
             raise CaptureError("enter a task name (1–160 characters)")
@@ -201,6 +236,10 @@ class Collector:
             status = self.status()
             if status["phase"] != "idle":
                 raise CaptureError("an episode is already active")
+            if status["initial_pose"]["editing"]:
+                raise CaptureError("finish or cancel initial pose setup before recording")
+            if not status["initial_pose"]["ready"]:
+                raise CaptureError("return to the demonstration start pose before recording")
             if not status["ready"]:
                 raise CaptureError("fresh robot telemetry, live camera and free disk are required")
             dual = len(self.cameras) > 1
@@ -249,6 +288,8 @@ class Collector:
                     except Exception as exc:
                         raise CaptureError(self._camera_message(role, str(exc))) from exc
                 with self._data:
+                    if self._initial_pose.pose and not self.status()["initial_pose"]["ready"]:
+                        raise CaptureError("the robot moved away from the demonstration start pose")
                     manifest.update(start_ns=time.monotonic_ns(), start_wall_ns=time.time_ns())
                     active = _Active(path, manifest, stream, sessions)
                     if dual and (failure := self._failure(active, self.status())):
@@ -372,6 +413,12 @@ class Collector:
                 with self._data:
                     self._active = None
                     self._last_result = value
+                    now = time.monotonic_ns()
+                    last = self._last_robot
+                    recent = last is not None and 0 <= now - last.observed_ns <= self.stale_ns
+                    self._initial_pose.episode_finished(
+                        phase in ("complete", "discarded"), last if recent else None, now
+                    )
             if operation == "save" and phase != "complete":
                 raise CaptureError(reason or "episode failed")
             return value

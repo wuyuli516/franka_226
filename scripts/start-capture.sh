@@ -73,6 +73,7 @@ add_option FRANKA_CAPTURE_DATA_ROOT --data-root
 add_option FRANKA_CAPTURE_DATASET_ROOT --dataset-root
 add_option FRANKA_CAPTURE_HTTP_PORT --port
 add_option FRANKA_CAPTURE_CONTROL_REVISION --control-revision
+add_option FRANKA_CAPTURE_INITIAL_POSE_FILE --initial-pose-file
 add_option FRANKA_CAPTURE_STALE_MS --stale-ms
 add_option FRANKA_CAPTURE_MAX_SKEW_MS --max-skew-ms
 add_option FRANKA_CAPTURE_MIN_FREE_MB --min-free-mb

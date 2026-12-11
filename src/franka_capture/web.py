@@ -64,6 +64,10 @@ button:not(:disabled), label:has(input:not(:disabled)) { cursor:pointer }
 <div class="follow-controls" aria-label="跟随控制">
 <p id="follow-status" role="status">正在读取跟随状态…</p>
 <p id="motion-target"></p>
+<div id="startup-feedback" hidden>
+<p id="startup-target-gaps"></p>
+<p id="startup-follower-gaps"></p>
+</div>
 <label><input id="motion-confirmed" type="checkbox" autocomplete="off">
 我在机械臂旁，已确认工作区清空、急停可用，并核对回零和夹爪动作</label>
 <button id="follow-start" disabled>启动跟随</button>
@@ -84,8 +88,21 @@ button:not(:disabled), label:has(input:not(:disabled)) { cursor:pointer }
 <div class="panel-images"><img alt="右相机 RGB"><img alt="右相机深度" hidden></div>
 <p class="panel-stats" role="status">等待相机</p></figure>
 </div>
-<p><label for="task">任务</label>
+<p><label for="task">任务指令（Prompt）</label>
 <input id="task" maxlength="160" placeholder="例如：抓取并放置方块"></p>
+<div id="initial-pose" hidden>
+<p id="initial-pose-status" role="status"></p>
+<p id="initial-pose-target" hidden></p>
+<p id="initial-pose-detail"></p>
+<p id="initial-pose-error" role="status" hidden></p>
+<div id="leader-alignment" hidden>
+<p id="leader-joint-diffs" role="status"></p>
+<p id="leader-gripper-diff"></p>
+</div>
+<button id="initial-pose-start" disabled>开始设置 Initial Pose</button>
+<button id="initial-pose-confirm" hidden disabled>确定 Initial Pose</button>
+<button id="initial-pose-cancel" hidden disabled>取消设置</button>
+</div>
 <button id="record" disabled>开始录制</button>
 <button id="save" disabled>保存</button>
 <button id="discard" disabled>丢弃</button>
@@ -99,6 +116,13 @@ button:not(:disabled), label:has(input:not(:disabled)) { cursor:pointer }
 <p id="episode-empty" hidden>没有可转换的回合。请先录制并保存。</p>
 <ul id="episode-list"></ul>
 <button id="export" disabled>转换所选回合为 LeRobot</button>
+<div id="dataset-paths" hidden>
+<p id="dataset-raw-root"></p>
+<p id="dataset-default-root"></p>
+<p><label for="dataset-output-root">导出保存位置（服务器绝对路径）</label>
+<input id="dataset-output-root" autocomplete="off" placeholder="/path/to/lerobot"></p>
+<button id="dataset-output" disabled>应用导出目录</button>
+</div>
 <p id="dataset-status" role="status">正在读取数据目录…</p>
 </section>
 <section aria-labelledby="datasets-title">
@@ -109,7 +133,10 @@ button:not(:disabled), label:has(input:not(:disabled)) { cursor:pointer }
 </main>
 <script>
 const el = id => document.getElementById(id);
-const endpoints = ["record", "save", "discard", "export", "finish-batch"];
+const poseOperations = {"initial-pose-start":"start", "initial-pose-confirm":"confirm",
+  "initial-pose-cancel":"cancel"};
+const endpoints = ["record", "save", "discard", "export", "finish-batch", "dataset-output",
+  ...Object.keys(poseOperations)];
 const outcomes = {complete:"已保存", discarded:"已丢弃", failed:"录制失败"};
 const selected = new Set(), options = new Map();
 let capture = null, catalog = null, action = "", updating = false, revision = 0;
@@ -120,7 +147,7 @@ const panels = [...document.querySelectorAll("[data-panel]")].map(panel => ({
   images:[...panel.querySelectorAll("img")], mode:panel.querySelector("select"),
   stats:panel.querySelector(".panel-stats"), name:panel.querySelector(".panel-title span")
 }));
-let episodeKey = "", datasetKey = "";
+let episodeKey = "", datasetKey = "", visibleOutputRoot = null;
 
 function text(id, value) {
   if (el(id).textContent !== value) el(id).textContent = value;
@@ -143,6 +170,15 @@ function updateControls() {
   const exporting = !catalog || catalog.job.state === "running";
   const batch = catalog?.batch;
   el("record").disabled = !!action || !capture?.ready || exporting || !!batch?.sealed;
+  const pose = capture?.initial_pose;
+  const poseSetting = !!pose?.editing;
+  const poseBlocked = !!action || !idle || !pose?.available ||
+    ["pending", "returning", "awaiting_leader"].includes(pose?.return_phase);
+  el("initial-pose-start").hidden = poseSetting;
+  el("initial-pose-start").disabled = poseBlocked;
+  el("initial-pose-confirm").hidden = el("initial-pose-cancel").hidden = !poseSetting;
+  el("initial-pose-confirm").disabled = poseBlocked || !capture?.robot_fresh;
+  el("initial-pose-cancel").disabled = poseBlocked;
   el("save").disabled = el("discard").disabled = !!action || !recording;
   el("task").disabled = !!action || !idle || exporting || !!batch?.episodes?.length;
   text("finish-batch", batch?.sealed && !exporting ? "重试转换" : "结束数据集并转换");
@@ -153,6 +189,8 @@ function updateControls() {
     follow?.start_enabled !== true || !idle || !["idle", "error"].includes(phase);
   el("follow-stop").disabled = followAction ||
     !["starting", "following", "error"].includes(phase);
+  el("dataset-output").disabled = !!action || !idle || exporting || !catalog?.paths;
+  el("dataset-output-root").disabled = el("dataset-output").disabled;
   const selectionBlocked = !!action || !idle || exporting || !catalog?.available;
   el("export").disabled = selectionBlocked || !selected.size;
   const first = options.get(selected.values().next().value)?.episode;
@@ -169,13 +207,38 @@ function clearImage(img) {
   img.removeAttribute("src");
   if (old.startsWith("blob:")) URL.revokeObjectURL(old);
 }
+function renderStartupFeedback(feedback) {
+  el("startup-feedback").hidden = !feedback;
+  if (!feedback) return;
+  if (!feedback.leader_online) {
+    text("startup-target-gaps", "等待小主臂只读反馈");
+    text("startup-follower-gaps", "");
+    return;
+  }
+  const signed = x => (x >= 0 ? "+" : "−") + Math.abs(x).toFixed(1);
+  const joints = (values, aligned) => values.map((x, i) =>
+    "J" + (i + 1) + " " + signed(x) + "°" + (aligned?.[i] === false ? " 超限" : "")
+  ).join(" · ");
+  const grip = signed(feedback.target_gripper_pp) + " 个百分点" +
+    (feedback.target_gripper_aligned ? "" : " 超限");
+  text("startup-target-gaps", "小主臂对启动目标 · " +
+    joints(feedback.target_joints_deg, feedback.target_joints_aligned) +
+    "　｜　夹爪手柄 " + grip + (feedback.target_gripper_nominal ? "（按标称开口）" : "") +
+    "　｜　上限 ±" + feedback.joint_limit_deg.toFixed(1) + "° / ±" +
+    feedback.gripper_limit_pp.toFixed(0) + " 个百分点");
+  text("startup-follower-gaps", feedback.follower_online ? "小主臂对当前大臂 · " +
+    joints(feedback.follower_joints_deg) + "　｜　夹爪 " +
+    signed(feedback.follower_gripper_pp) + " 个百分点" : "等待大臂与夹爪的只读反馈");
+}
 function renderFollow() {
+  renderStartupFeedback(follow?.startup_feedback);
   const labels = {idle:"待启动", starting:"正在启动", following:"跟随中",
     stopping:"正在停止", error:"跟随异常", unmanaged:"此入口不控制跟随"};
   text("follow-status", "跟随 · " + (labels[follow?.phase] || "连接中断"));
+  const home = follow?.home_source === "demonstration" ? "前往示范起始位" : "回零";
   text("motion-target", Array.isArray(follow?.home_degrees) ?
-    "启动动作 · 回零 [" + follow.home_degrees.map(q => q + "°").join(", ") +
-    "] · 打开夹爪至 " + follow.gripper_open_mm + " mm" : "");
+    "启动动作 · " + home + " [" + follow.home_degrees.map(q => q + "°").join(", ") +
+    "] · 打开夹爪至 " + follow.gripper_open_mm + " mm" : follow?.startup_target_error || "");
   const noAuth = follow?.authorized === false ? "本次会话没有系统授权，无法启动跟随。" : "";
   text("follow-detail", followError || (follow ?
     [noAuth, follow.detail, follow.log_path].filter(Boolean).join(" · ") : ""));
@@ -211,6 +274,69 @@ function renderPanel(tile, camera, role) {
     fmtRate(f?.depth) + (Number.isFinite(camera.frame_age_s) ?
       "　帧龄 " + Math.round(camera.frame_age_s * 1000) + " ms" : "");
 }
+function renderLeaderAlignment(pose) {
+  const waiting = pose.return_phase === "awaiting_leader";
+  el("leader-alignment").hidden = !waiting;
+  if (!waiting) return;
+  const values = pose.leader_alignment;
+  if (!values) {
+    text("leader-joint-diffs", "等待主臂实测反馈");
+    text("leader-gripper-diff", "");
+    return;
+  }
+  const signed = value => (value >= 0 ? "+" : "−") + Math.abs(value).toFixed(1);
+  const joints = values.joints.map((joint, i) => {
+    let value = "J" + (i + 1) + " " + signed(joint.target_deg) + "°";
+    if (Math.abs(joint.follower_deg) > values.joint_tolerance_deg &&
+        Math.abs(joint.target_deg) <= values.joint_tolerance_deg) {
+      value += "（对从臂 " + signed(joint.follower_deg) + "°）";
+    }
+    return value + (joint.aligned ? "" : " 未对齐");
+  });
+  text("leader-joint-diffs", "主臂相对回位目标 · " + joints.join(" · ") +
+    "　｜　关节容差 ±" + values.joint_tolerance_deg.toFixed(1) + "°");
+  text("leader-gripper-diff", "主臂夹爪手柄开度偏差 · " + signed(values.gripper_error_pp) +
+    " 个百分点" + (values.gripper_aligned ? "" : "（未对齐）") +
+    "　｜　容差 ±" + values.gripper_tolerance_pp.toFixed(1) + " 个百分点");
+}
+function renderInitialPose(pose) {
+  el("initial-pose").hidden = !pose?.available;
+  if (!pose?.available) return;
+  renderLeaderAlignment(pose);
+  const target = pose.target;
+  const joints = (values, format) =>
+    values.map((value, i) => "J" + (i + 1) + " " + format(value)).join(" · ");
+  const angle = value => value.toFixed(1) + "°";
+  const opening = value => value.toFixed(1) + " mm";
+  const delta = (value, format) => (value >= 0 ? "+" : "−") + format(Math.abs(value));
+  el("initial-pose-target").hidden = !target;
+  text("initial-pose-target", target ?
+    "目标关节角 · " + joints(target.joints_rad, q => angle(q * 180 / Math.PI)) +
+      "　｜　夹爪目标开口 · " + opening(target.gripper_open_m * 1000) : "");
+  el("initial-pose-error").hidden = !pose.return_error;
+  text("initial-pose-error", pose.return_error || "");
+
+  if (pose.editing) {
+    text("initial-pose-status", "正在设置示范起始位 · 调整并摆稳后，点击「确定 Initial Pose」");
+    const current = pose.current;
+    text("initial-pose-detail", current ?
+      "当前实测关节角 · " + joints(current.joints_deg, angle) +
+        "　｜　夹爪实测开口 · " + opening(current.gripper_mm) : "等待实测关节和夹爪反馈");
+    return;
+  }
+  const phases = {
+    pending: "正在请求回起始位",
+    returning: "正在自动回起始位",
+    awaiting_leader: "从臂已回位，等待主臂和夹爪命令对齐",
+    failed: "自动回位未完成",
+  };
+  text("initial-pose-status", "示范起始位 · " + (phases[pose.return_phase] ||
+    (!target ? "尚未保存" : pose.at_pose ? "已到起始位" : "等待回到起始位")));
+  text("initial-pose-detail", pose.joints_error_deg ?
+    "当前关节偏差（实测 − 目标） · " + joints(pose.joints_error_deg, q => delta(q, angle)) +
+      "　｜　夹爪开口偏差 · " + delta(pose.gripper_error_mm, opening) :
+    target ? "当前偏差 · 等待实测关节和夹爪反馈" : "");
+}
 function renderCapture() {
   const s = capture;
   if (!s) {
@@ -226,6 +352,7 @@ function renderCapture() {
     " · " + (Number.isFinite(s?.robot_fps) ? s.robot_fps.toFixed(1) + " Hz" : "— Hz") +
     (Number.isFinite(s?.robot_age_ms) ? " · 更新时延 " + s.robot_age_ms + " ms" : ""));
   renderFollow();
+  renderInitialPose(s?.initial_pose);
   const last = s?.last;
   text("message", captureError || (action === "save" ? "正在检查并保存…" : "") ||
     s?.error || (last ? outcomes[last.result] + " · " + last.path +
@@ -296,7 +423,18 @@ function renderArchives(datasets) {
     el("dataset-list").append(row);
   }
 }
+function renderOutputPaths(paths) {
+  el("dataset-paths").hidden = !paths;
+  if (!paths) return;
+  text("dataset-raw-root", "原始录制 · " + paths.raw);
+  text("dataset-default-root", "默认导出目录 · " + paths.default);
+  if (visibleOutputRoot !== paths.current) {
+    visibleOutputRoot = paths.current;
+    el("dataset-output-root").value = paths.current;
+  }
+}
 function renderCatalog() {
+  renderOutputPaths(catalog?.paths);
   let status = "数据目录暂不可用";
   if (catalog) {
     const job = catalog.job;
@@ -318,7 +456,8 @@ function renderCatalog() {
   if (batch?.episodes?.length || batch?.pending) el("task").value = batch.task;
   text("batch-status", batch ? "当前数据集 · " + batch.task + " · 已保存 " +
     batch.episodes.length + " 条 episode" + (batch.export_id ? " · 正在转换，跟随不停止" :
-      batch.sealed ? " · 已结束录制，等待重试转换" : "") :
+      batch.sealed ? " · 已结束录制，等待重试转换" :
+      batch.episodes.length ? " · 更换任务指令前，请结束本批并转换" : "") :
     "录制并保存至少一条 episode 后，可以结束数据集并转换。");
   const submitting = action === "export" || action === "finish-batch";
   text("dataset-status", exportError || (submitting ? "正在启动转换…" : status));
@@ -350,21 +489,30 @@ async function change(id) {
   action = id;
   revision++;
   const conversion = id === "export" || id === "finish-batch";
-  if (conversion) exportError = "";
+  const outputSetting = id === "dataset-output";
+  if (conversion || outputSetting) exportError = "";
   else captureError = "";
   updateControls();
   renderCapture();
   renderCatalog();
   try {
     const body = id === "record" ? {task:el("task").value} :
-      id === "export" ? {episodes:[...selected]} : {};
-    const result = await api(id === "finish-batch" ? "dataset/finish" : id, body);
+      id === "export" ? {episodes:[...selected]} :
+      poseOperations[id] ? {operation:poseOperations[id]} :
+      outputSetting ? {directory:el("dataset-output-root").value} : {};
+    const route = id === "finish-batch" ? "dataset/finish" :
+      poseOperations[id] ? "initial-pose" : outputSetting ? "dataset/output" : id;
+    const result = await api(route, body);
     if (conversion) {
       catalog.job = result;
       if (id === "export") selected.clear();
+    } else if (outputSetting) {
+      catalog.paths = result;
+      renderOutputPaths(result);
+      el("dataset-output-root").value = result.current;
     }
   } catch (e) {
-    if (conversion) exportError = e.message;
+    if (conversion || outputSetting) exportError = e.message;
     else captureError = e.message;
   } finally {
     action = "";
@@ -442,8 +590,10 @@ _POST_FIELDS = {
     "/api/record": {"task"},
     "/api/save": set(),
     "/api/discard": set(),
+    "/api/initial-pose": {"operation"},
     "/api/export": {"episodes"},
     "/api/dataset/finish": set(),
+    "/api/dataset/output": {"directory"},
     "/api/follow/start": {"motion_confirmed"},
     "/api/follow/stop": set(),
 }
@@ -455,6 +605,7 @@ class DatasetOperations(Protocol):
     def start_recording(self, task: str) -> dict: ...
     def finish_recording(self, operation: str) -> dict: ...
     def finish_dataset(self) -> dict: ...
+    def set_output_root(self, directory: str) -> dict: ...
     def archive(self, dataset_id: str) -> Path: ...
 
 
@@ -648,6 +799,11 @@ class OperatorHandler(BaseHTTPRequestHandler):
                     )
                 except RuntimeError as exc:
                     raise CaptureError(str(exc)) from exc
+            elif self.path == "/api/dataset/output":
+                if datasets is None:
+                    self._json(503, {"error": "dataset conversion is not configured"})
+                    return
+                result = datasets.set_output_root(body["directory"])
             elif self.path == "/api/dataset/finish":
                 if datasets is None:
                     self._json(503, {"error": "dataset conversion is not configured"})
@@ -665,6 +821,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
                     self._json(503, {"error": "dataset conversion is not configured"})
                     return
                 result = datasets.start(ids)
+            elif self.path == "/api/initial-pose":
+                result = collector.edit_initial_pose(body["operation"])
             elif self.path == "/api/record":
                 start = datasets.start_recording if datasets is not None else collector.start
                 result = start(body["task"])

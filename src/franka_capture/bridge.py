@@ -6,6 +6,7 @@ import socket
 import time
 import uuid
 from numbers import Real
+from pathlib import Path
 from typing import Iterable, List
 
 
@@ -127,6 +128,114 @@ def align_fr3(read, send, *, clock=time.monotonic, sleep=time.sleep, log=print):
         next_send = now + _ALIGN_PERIOD
 
 
+class EpisodeReturn:
+    """Handle a saved episode's return in the existing follower command loop."""
+
+    def __init__(self, mailbox, epoch):
+        self.mailbox = Path(mailbox)
+        self.epoch = epoch
+        self.request_id = ""
+        self.phase = "idle"
+        self.detail = ""
+        self._poll_ns = 0
+        self._deadline_ns = 0
+        self._next_step_ns = 0
+        self._settled = 0
+        self._target = None
+        self._command = None
+        self._leader_alignment = None
+
+    @property
+    def status(self):
+        if not self.request_id:
+            return None
+        result = [self.request_id, self.phase, self.detail]
+        if self.phase == "awaiting_leader" and self._leader_alignment is not None:
+            result.append(self._leader_alignment)
+        return result
+
+    def _read_request(self, now_ns):
+        if self.phase != "idle" or now_ns < self._poll_ns:
+            return None
+        self._poll_ns = now_ns + 50_000_000
+        try:
+            with self.mailbox.open("rb") as handle:
+                data = json.loads(handle.read(2048))
+            if (
+                data["epoch"] != self.epoch
+                or uuid.UUID(hex=data["id"]).hex != data["id"]
+                or data["id"] == self.request_id
+                or not 0 <= data["expires_ns"] - now_ns <= 2_000_000_000
+            ):
+                return None
+            target = data["joints_rad"]
+            if len(target) != 7 or not all(
+                type(q) in (int, float) and math.isfinite(q) for q in target
+            ):
+                return None
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError):
+            return None
+        return data["id"], target
+
+    def choose(self, leader, feedback, previous_action, *, now_ns):
+        """Supply the return setpoint or pass through the leader when teleop is active."""
+        request = self._read_request(now_ns)
+        if request is None and self.phase == "idle":
+            return leader
+        observed = fr3_feedback_in_action_coordinates(feedback)
+        if request is not None:
+            self.request_id, self._target = request
+            self.detail = ""
+            self._leader_alignment = None
+            gaps = [abs(self._target[i] - observed[i]) for i in range(7)]
+            axis = max(range(7), key=gaps.__getitem__)
+            if gaps[axis] > _ALIGN_START_LIMIT:
+                self.detail = (
+                    f"J{axis + 1} 距起始位 {math.degrees(gaps[axis]):.1f}°，"
+                    f"超过 {math.degrees(_ALIGN_START_LIMIT):.1f}° 的自动回位上限"
+                )
+                return leader
+            self.phase = "returning"
+            self._command = observed[:7] + [float(previous_action[7])]
+            self._deadline_ns = now_ns + int(_ALIGN_DURATION * 1e9)
+            self._next_step_ns = now_ns
+            self._settled = 0
+        if self.phase == "returning" and now_ns >= self._next_step_ns:
+            if now_ns >= self._deadline_ns:
+                raise ValueError("FR3 automatic return timed out before the arm settled")
+            near = max(abs(self._target[i] - observed[i]) for i in range(7)) <= _ALIGN_SETTLED
+            command_at_target = all(
+                abs(self._command[i] - self._target[i]) <= 1e-9 for i in range(7)
+            )
+            self._settled = self._settled + 1 if near and command_at_target else 0
+            self._command[:7] = [
+                _paced_joint_target(self._command[i], self._target[i], observed[i], i + 1)
+                for i in range(7)
+            ]
+            if self._settled >= _ALIGN_SETTLED_SAMPLES:
+                self.phase = "awaiting_leader"
+                self._settled = 0
+            self._next_step_ns = now_ns + int(_ALIGN_PERIOD * 1e9)
+        elif self.phase == "awaiting_leader":
+            to_target = [float(leader[i] - self._command[i]) for i in range(7)]
+            to_follower = [float(leader[i] - observed[i]) for i in range(7)]
+            # The controller uses closure; present the difference in opening to the operator.
+            opening = float(self._command[7] - leader[7])
+            self._leader_alignment = {
+                "target_rad": to_target,
+                "follower_rad": to_follower,
+                "opening": opening,
+                "tolerance": _ALIGN_SETTLED,
+            }
+            arm_gap = max(map(abs, to_target + to_follower))
+            close = arm_gap <= _ALIGN_SETTLED and abs(opening) <= _ALIGN_SETTLED
+            self._settled = self._settled + 1 if close else 0
+            if self._settled >= _ALIGN_SETTLED_SAMPLES:
+                self.phase = "idle"
+                return leader
+        return list(self._command)
+
+
 class Sender:
     """Send at most one datagram per completed cycle; no retries or waiting."""
 
@@ -137,7 +246,7 @@ class Sender:
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.socket.setblocking(False)
 
-    def publish(self, feedback, requested, observed_ns, command_ns):
+    def publish(self, feedback, requested, observed_ns, command_ns, return_status=None):
         seq, self.seq = self.seq, self.seq + 1
         try:
             packet = json.dumps(
@@ -149,6 +258,7 @@ class Sender:
                     "requested": list(map(float, requested)),
                     "observed_ns": observed_ns,
                     "command_ns": command_ns,
+                    **({"return_status": return_status} if return_status is not None else {}),
                 },
                 separators=(",", ":"),
                 allow_nan=False,

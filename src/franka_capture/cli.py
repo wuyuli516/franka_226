@@ -85,6 +85,10 @@ def _launch(args):
             height=args.height,
             fps=args.camera_fps,
         )
+        initial_pose_file = args.initial_pose_file or (
+            root.parent / "initial_pose.json" if args.simulate else Path("config/initial_pose.json")
+        )
+        mailbox = os.environ.get("FRANKA_CAPTURE_RETURN_REQUEST") if not args.simulate else None
         collector = Collector(
             root,
             cameras,
@@ -94,6 +98,8 @@ def _launch(args):
             max_skew_ms=args.max_skew_ms,
             max_seconds=args.max_seconds,
             control_revision=args.control_revision,
+            initial_pose_file=initial_pose_file.expanduser().resolve(),
+            return_request_file=Path(mailbox) if mailbox else None,
         )
         stack.callback(collector.close)
         stopping = threading.Event()
@@ -137,6 +143,9 @@ def _start_args(parser):
     parser.add_argument("--min-free-mb", type=int, default=1024)
     parser.add_argument("--max-seconds", type=int, default=300)
     parser.add_argument("--control-revision", default="unspecified")
+    parser.add_argument(
+        "--initial-pose-file", type=Path, help="site-local demonstration start pose"
+    )
 
 
 def parser() -> argparse.ArgumentParser:

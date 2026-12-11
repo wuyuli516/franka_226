@@ -130,6 +130,70 @@ def test_published_archive_must_be_owned_by_finalized_catalog(service):
         service.archive(ident)
 
 
+def test_custom_export_root_persists_and_preserves_downloads(service, tmp_path, monkeypatch):
+    ident = "dataset-20261126T072229-174cb4b5eefa"
+    original = service.default_root / ident
+    original.mkdir()
+    archive = original / "dataset.zip"
+    archive.write_bytes(b"PK")
+    (original / "catalog.json").write_text(
+        json.dumps(
+            {
+                "id": ident,
+                "task": "pick",
+                "episodes": [FIRST],
+                "frames": 12,
+                "fps": 30,
+                "simulated": False,
+                "archive_bytes": 2,
+            }
+        )
+    )
+    target = tmp_path / "another drive" / "export"
+    assert service.set_output_root(str(target)) == {
+        "raw": str(service.collector.root),
+        "default": str(service.default_root),
+        "current": str(target),
+    }
+    assert service.archive(ident) == archive
+
+    materialize(service.collector.root, FIRST)
+    process = SimpleNamespace(returncode=None)
+    process.poll = lambda: process.returncode
+    started = []
+
+    def launch(command, **_):
+        started.append(Path(command[4]))
+        return process
+
+    monkeypatch.setattr("franka_capture.datasets.subprocess.Popen", launch)
+    service.start([FIRST])
+    assert started[0].parent.parent == target
+    with pytest.raises(CaptureError, match="conversion"):
+        service.set_output_root(str(service.default_root))
+    process.returncode = 1
+    service.catalog()
+
+    restored = DatasetService(service.collector, service.default_root)
+    try:
+        assert restored.root == target
+        assert restored.archive(ident) == archive
+        assert restored.catalog()["datasets"][0]["directory"] == str(original)
+    finally:
+        restored.close()
+
+
+def test_output_root_rejects_relative_and_raw_paths_or_active_recording(service, tmp_path):
+    with pytest.raises(ValueError, match="absolute"):
+        service.set_output_root("relative/path")
+    with pytest.raises(ValueError, match="overlap"):
+        service.set_output_root(str(service.collector.root / "nested"))
+    service.collector.phase = "recording"
+    with pytest.raises(CaptureError, match="record"):
+        service.set_output_root(str(tmp_path / "custom"))
+    assert service.root == service.default_root
+
+
 def test_closing_rejects_late_requests(service):
     materialize(service.collector.root, FIRST)
     service.close()

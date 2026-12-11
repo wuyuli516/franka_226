@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import stat
@@ -12,7 +13,10 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from .startup_feedback import StartupFeedback
 
 FOLLOW_SOCKET_ENV = "FRANKA_CAPTURE_FOLLOW_SOCKET"
 _REQUESTS = {b"status\n", b"confirmed-start\n", b"stop\n"}
@@ -91,8 +95,9 @@ class FollowCleanupError(RuntimeError):
 
 
 class FollowAttempt:
-    def __init__(self, supervisor: FollowControl):
+    def __init__(self, supervisor: FollowControl, startup_pose: tuple[float, ...] | None = None):
         self._supervisor = supervisor
+        self.startup_pose = startup_pose
         self.cancelled = Event()
 
     def check(self) -> None:
@@ -126,10 +131,14 @@ class FollowControl:
         *,
         permission_ready: Callable[[], bool],
         home_degrees: tuple[float, ...] | None = None,
+        startup_pose: Callable[[], tuple[float, ...]] | None = None,
+        startup_feedback: StartupFeedback | None = None,
     ):
         self._workflow = workflow
         self._permission_ready = permission_ready
         self._target = tuple(home_degrees) if home_degrees is not None else None
+        self._startup_pose = startup_pose
+        self._startup_feedback = startup_feedback
         self._lock = Lock()
         self._attempt: FollowAttempt | None = None
         self._worker: Thread | None = None
@@ -155,8 +164,28 @@ class FollowControl:
             and self._attempt is None
             and not (self._closed or self._unsafe),
         }
-        if self._target is not None:
-            state.update(home_degrees=list(self._target), gripper_open_mm=90)
+        target = self._target
+        exact_target = None
+        if self._startup_pose is not None:
+            try:
+                pose = (
+                    self._attempt.startup_pose
+                    if self._attempt is not None
+                    else self._startup_pose()
+                )
+                assert pose is not None
+                exact_target = pose
+                target = tuple(round(math.degrees(q), 1) for q in pose)
+            except RuntimeError as exc:
+                target = None
+                state.update(start_enabled=False, startup_target_error=str(exc))
+            state["home_source"] = "demonstration"
+        if target is not None:
+            state.update(home_degrees=list(target), gripper_open_mm=90)
+            if self._startup_feedback is not None and self._attempt is None:
+                state["startup_feedback"] = self._startup_feedback.status(
+                    exact_target or tuple(math.radians(q) for q in target)
+                )
         return state
 
     def status(self) -> dict:
@@ -175,7 +204,8 @@ class FollowControl:
                 raise RuntimeError("A follow request is already active.")
             if not self._permission_ready():
                 raise RuntimeError(_PERMISSION_ERROR)
-            attempt = self._attempt = FollowAttempt(self)
+            pose = self._startup_pose() if self._startup_pose is not None else None
+            attempt = self._attempt = FollowAttempt(self, pose)
             self._set("starting", "Web motion confirmation accepted. Preparing follow.")
             self._worker = Thread(target=self._run, args=(attempt,), name="follow-supervisor")
             self._worker.start()
@@ -191,6 +221,13 @@ class FollowControl:
     def _run(self, attempt: FollowAttempt) -> None:
         failure = None
         try:
+            if self._startup_feedback is not None:
+                try:
+                    self._startup_feedback.stop()
+                except Exception as exc:
+                    raise FollowCleanupError(
+                        f"read-only feedback did not disconnect: {exc}"
+                    ) from exc
             self._workflow(attempt)
         except FollowCancelled:
             pass
@@ -204,6 +241,8 @@ class FollowControl:
                     self._unsafe = isinstance(failure, FollowCleanupError)
                     self._set("error", str(failure))
                 self._attempt = None
+                if self._startup_feedback is not None and not (self._unsafe or self._closed):
+                    self._startup_feedback.start()
 
     def __enter__(self) -> FollowControl:
         return self
@@ -214,6 +253,8 @@ class FollowControl:
         self.stop()
         if self._worker is not None:
             self._worker.join()
+        if self._startup_feedback is not None:
+            self._startup_feedback.stop()
         if self._unsafe:
             raise FollowCleanupError(self._state["detail"])
 

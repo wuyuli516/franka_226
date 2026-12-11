@@ -242,7 +242,13 @@ def test_full_sequence_waits_for_feedback_and_gripper_disconnect(monkeypatch, tm
 
     assert procs["gripper"].returncode == 0
     assert procs["recorder"].returncode == -session.signal.SIGTERM
-    assert child_envs["follow"] == {"FRANKA_CAPTURE_SOCKET": str(cfg.socket_path)}
+    assert child_envs["follow"] == {
+        "FRANKA_CAPTURE_SOCKET": str(cfg.socket_path),
+        "FRANKA_CAPTURE_RETURN_REQUEST": str(tmp_path / "return-request.json"),
+    }
+    assert child_envs["recorder"]["FRANKA_CAPTURE_RETURN_REQUEST"] == (
+        child_envs["follow"]["FRANKA_CAPTURE_RETURN_REQUEST"]
+    )
     assert all(
         FOLLOW_SOCKET_ENV not in env for name, env in child_envs.items() if name != "recorder"
     )
@@ -419,3 +425,26 @@ def test_follow_exposes_precise_alignment_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(session, "child_exit", lambda proc: 1)
     with pytest.raises(session.SessionError, match=r"J4: gap 0[.]510 rad.*follow[.]log"):
         session.check_children([("follow", Child(20))], logs=tmp_path, subphase="fresh telemetry")
+
+
+def test_saved_demonstration_pose_can_override_driver_home(tmp_path):
+    pose_path = tmp_path / "pose.json"
+    pose_path.write_text('{"joints_rad":[0,0,0,-1.70,0,1.60,0.71],"gripper_open_m":0.08}')
+    cfg = session.Config(
+        tmp_path,
+        tmp_path,
+        Path("/path/to/conda.sh"),
+        Path("leader"),
+        8079,
+        (0.0,) * 7,
+        tmp_path / "telemetry.sock",
+        startup_pose_path=pose_path,
+    )
+    target = session.configured_startup_pose(cfg)
+    assert target == (0.0, 0.0, 0.0, -1.70, 0.0, 1.60, 0.71)
+    argv = session.robot_command(cfg, "robot", startup_pose=target)
+    assert "robot_model.rest_pose=[0,0,0,-1.7,0,1.6,0.71]" in argv
+    assert not any("rest_pose=" in a for a in session.robot_command(cfg, "robot"))
+    pose_path.unlink()
+    with pytest.raises(session.SessionError, match="Save an initial pose"):
+        session.configured_startup_pose(cfg)

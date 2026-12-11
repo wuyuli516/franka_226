@@ -1,6 +1,8 @@
+diff --git a/teleop/experiments/run_env.py b/teleop/experiments/run_env.py
+index 19398bf..9b6c53d 100644
 --- a/teleop/experiments/run_env.py
 +++ b/teleop/experiments/run_env.py
-@@ -45,6 +45,22 @@
+@@ -45,6 +45,22 @@ class Args:
 
 
  def main(args):
@@ -13,7 +15,7 @@
 +        import stat
 +
 +        from franka_capture_session_bridge import (
-+            Sender, align_fr3, fr3_feedback_in_action_coordinates,
++            EpisodeReturn, Sender, align_fr3, fr3_feedback_in_action_coordinates,
 +        )
 +
 +        capture_endpoint = os.environ.get("FRANKA_CAPTURE_SOCKET", "")
@@ -23,19 +25,25 @@
      if args.mock:
          robot_client = PrintRobot(8, dont_print=True)
          camera_clients = {}
-@@ -58,7 +74,10 @@
+@@ -57,8 +73,16 @@ def main(args):
+         robot_client = ZMQClientRobot(port=args.tele_port, host=args.hostname)
      env = RobotEnv(robot_client, control_rate_hz=args.hz, camera_dict=camera_clients)
      telemetry = None
++    episode_return = None
++    previous_action = None
      endpoint = os.environ.get("FRANKA_CAPTURE_SOCKET")
 -    if endpoint and args.agent == "teleop" and not args.bimanual and not args.mock:
 +    if fr3_closure_startup:
 +        telemetry = Sender(capture_endpoint)
++        mailbox = os.environ.get("FRANKA_CAPTURE_RETURN_REQUEST")
++        if mailbox:
++            episode_return = EpisodeReturn(mailbox, telemetry.epoch)
 +        env.capture_timing = True
 +    elif endpoint and args.agent == "teleop" and not args.bimanual and not args.mock:
          try:
              from franka_capture_bridge import Sender
 
-@@ -137,6 +156,8 @@
+@@ -137,6 +161,8 @@ def main(args):
              curr_joints = env.get_obs()["joint_positions"]
              curr_joints = np.array(curr_joints)
              if reset_joints.shape == curr_joints.shape:
@@ -44,7 +52,7 @@
                  max_delta = (np.abs(curr_joints - reset_joints)).max()
                  steps = min(int(max_delta / 0.01), 100)
 
-@@ -158,62 +179,80 @@
+@@ -158,62 +184,80 @@ def main(args):
          else:
              raise ValueError("Invalid agent name")
 
@@ -178,7 +186,7 @@
 
      if args.use_save_interface:
          from teleop.data_utils.keyboard_interface import KBReset
-@@ -234,7 +273,11 @@
+@@ -234,7 +278,11 @@ def main(args):
              end="",
              flush=True,
          )
@@ -191,3 +199,25 @@
          dt = datetime.datetime.now()
          if args.use_save_interface:
              state = kb_interface.update()
+@@ -259,8 +307,20 @@ def main(args):
+         else:
+             before = obs["joint_positions"]
+             observed_ns = env.last_observation_monotonic_ns
++            if episode_return is not None and previous_action is not None:
++                try:
++                    action = np.asarray(episode_return.choose(
++                        action, before, previous_action, now_ns=time.monotonic_ns()
++                    ))
++                except ValueError as exc:
++                    print(f"FR3_ALIGNMENT_FAILED {exc}", flush=True)
++                    raise
+             obs = env.step(action)
+-            telemetry.publish(before, action, observed_ns, env.last_command_monotonic_ns)
++            previous_action = action
++            telemetry.publish(
++                before, action, observed_ns, env.last_command_monotonic_ns,
++                episode_return.status if episode_return is not None else None,
++            )
+
+
+ if __name__ == "__main__":
