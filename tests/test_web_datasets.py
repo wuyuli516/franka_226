@@ -148,6 +148,16 @@ def test_catalog_and_export_job_for_multiple_episodes(http):
     assert request(http, "GET", "/api/datasets")[2]["job"] == job
 
 
+def test_startup_animation_reads_local_follow_status(http):
+    feedback = {"leader_online": True, "leader_angles_deg": [0.0] * 7}
+    http.follow = SimpleNamespace(status=lambda: {"phase": "idle", "startup_feedback": feedback})
+    assert request(http, "GET", "/api/follow/status")[2]["startup_feedback"] == feedback
+    status, headers, script = request(http, "GET", "/assets/startup-alignment.mjs")
+    assert status == 200 and headers.get_content_type() == "text/javascript"
+    assert b"function armPose" in script
+    assert request(http, "GET", "/api/follow/status", Origin="http://example.org")[0] == 403
+
+
 def test_output_directory_routes_show_default_and_update_destination(http):
     original = request(http, "GET", "/api/datasets")[2]["paths"]
     assert original["current"] == original["default"]

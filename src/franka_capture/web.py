@@ -41,6 +41,34 @@ img { display:block; width:100%; aspect-ratio:4/3; background:#f0f2f4; object-fi
                                              min-height:1.3em; overflow-wrap:anywhere }
 .follow-controls { border-bottom:1px solid #e4eaee; padding-bottom:.6rem; margin-bottom:.8rem }
 .follow-controls label { display:block }
+.alignment-preview { border:1px solid #c9d9e1; border-radius:.55rem; overflow:hidden;
+                     background:#fafcfd; margin:.85rem 0 }
+.alignment-preview summary { padding:.75rem .8rem; font-weight:650; cursor:pointer }
+.alignment-content { padding:0 .8rem .8rem }
+.alignment-content p { font-size:.87rem; margin:.45rem 0 }
+.alignment-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:0 .4rem }
+.alignment-toolbar select { font:inherit; padding:.3rem; margin:.2rem 0 }
+.alignment-toolbar label { display:inline-flex; align-items:center; gap:.4rem }
+.alignment-zoom { display:inline-flex; gap:.25rem; align-items:center }
+.alignment-zoom output { min-width:3.2rem; text-align:center; font-variant-numeric:tabular-nums }
+.alignment-diagrams { display:grid; gap:.65rem; grid-template-columns:repeat(2,minmax(0,1fr)) }
+.alignment-diagrams figure { background:#fff }
+.alignment-diagrams figcaption { font-size:.9rem; font-weight:650 }
+.alignment-diagrams canvas { width:100%; height:auto; display:block }
+.alignment-diagrams canvas { touch-action:none; cursor:grab }
+.alignment-diagrams canvas.dragging { cursor:grabbing }
+.alignment-diagrams canvas:focus-visible { outline:2px solid #15758f; outline-offset:2px }
+.alignment-scroll { overflow:auto }
+.alignment-grid { border-collapse:collapse; width:100%; font-size:.87rem;
+                  font-variant-numeric:tabular-nums; text-align:left; white-space:nowrap }
+.alignment-grid th, .alignment-grid td { border-bottom:1px solid #e2e9ed; padding:.24rem .45rem }
+.alignment-grid button { color:#135670; border:0; border-radius:.3rem; background:#e7f4f8;
+                         padding:.25rem .45rem; margin:0 }
+.alignment-grid button[aria-pressed=true] { background:#11566e; color:white }
+.alignment-grid tr[data-level=over] td:nth-child(n+3) { color:#a64211; font-weight:650 }
+.alignment-grid tr[data-level=close] td:nth-child(n+3) { color:#1a634b }
+#alignment-guidance { min-height:1.4em; font-weight:650; color:#17465b }
+@media (max-width:650px) { .alignment-diagrams { grid-template-columns:1fr } }
 #follow-stop { color:#a42230 }
 #finish-batch:not(:disabled) { background:#164d72; color:white; border-color:#164d72 }
 button, input { font:inherit; padding:.55rem .8rem; margin:.25rem .25rem .25rem 0 }
@@ -68,6 +96,43 @@ button:not(:disabled), label:has(input:not(:disabled)) { cursor:pointer }
 <p id="startup-target-gaps"></p>
 <p id="startup-follower-gaps"></p>
 </div>
+<details id="alignment-preview" class="alignment-preview" data-live-alignment open hidden>
+<summary>实时对齐动画</summary>
+<div class="alignment-content">
+<p>两臂分别以各自的底座为参考。小主臂用简化骨架显示关节方向。</p>
+<div class="alignment-toolbar">
+<label>视角 <select id="alignment-view">
+<option value="oblique">斜视</option><option value="front">正视</option>
+<option value="side">侧视</option><option value="top">俯视</option>
+<option value="custom" disabled>自定义</option>
+</select></label>
+<span class="alignment-zoom" role="group" aria-label="缩放">
+<button id="alignment-zoom-out" type="button" aria-label="缩小">−</button>
+<output id="alignment-zoom" aria-label="缩放比例">100%</output>
+<button id="alignment-zoom-in" type="button" aria-label="放大">＋</button>
+</span>
+<button id="alignment-view-reset" type="button">重置视图</button>
+<button id="alignment-guide" type="button" disabled>演示这个关节怎么转</button>
+</div>
+<p id="alignment-guidance"></p>
+<div class="alignment-diagrams">
+<figure><figcaption>小主臂 · 实时姿态</figcaption>
+<canvas id="alignment-leader" width="420" height="265" tabindex="0"
+aria-label="小主臂骨架，可拖动或用方向键旋转">小主臂骨架</canvas></figure>
+<figure><figcaption>大臂 · 实时姿态</figcaption>
+<canvas id="alignment-follower" width="420" height="265" tabindex="0"
+aria-label="大臂骨架，可拖动或用方向键旋转">大臂骨架</canvas></figure>
+</div>
+<p>拖动旋转，滚轮或「＋／−」缩放，两幅图同步。虚线是启动目标，点击关节可看旋转方向。</p>
+<div class="alignment-scroll">
+<table class="alignment-grid">
+<thead><tr><th scope="col">关节</th><th scope="col">小主臂 / 目标</th>
+<th scope="col">启动偏差</th><th scope="col">往哪调</th><th scope="col">调整趋势</th></tr></thead>
+<tbody id="alignment-joints"></tbody>
+</table>
+</div>
+</div>
+</details>
 <label><input id="motion-confirmed" type="checkbox" autocomplete="off">
 我在机械臂旁，已确认工作区清空、急停可用，并核对回零和夹爪动作</label>
 <button id="follow-start" disabled>启动跟随</button>
@@ -581,8 +646,10 @@ for (const tile of panels) {
 update();
 setInterval(update, 750);
 </script>
+<script type="module" src="/assets/startup-alignment.mjs"></script>
 """
 
+_ALIGNMENT_MODULE = Path(__file__).with_name("startup_alignment.mjs")
 _HOST = re.compile(r"(?:localhost|127\.0\.0\.1)(?::([0-9]{1,5}))?", re.IGNORECASE)
 _DOWNLOAD = re.compile(r"/api/datasets/([A-Za-z0-9_-]{1,128})/download")
 _PREVIEW = re.compile(r"/preview/(default|left|right)/(color\.jpg|depth\.jpg|rgbd\.json)")
@@ -698,6 +765,11 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/":
             self._respond(200, PAGE.encode(), "text/html; charset=utf-8")
+        elif self.path == "/assets/startup-alignment.mjs":
+            self._respond(200, _ALIGNMENT_MODULE.read_bytes(), "text/javascript; charset=utf-8")
+        elif self.path == "/api/follow/status":
+            follow = getattr(self.server, "follow", None)
+            self._json(200, follow.status() if follow else {"phase": "unmanaged"})
         elif self.path == "/api/status":
             status = self.server.collector.status()
             follow = getattr(self.server, "follow", None)

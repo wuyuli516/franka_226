@@ -114,23 +114,29 @@ class StartupFeedback:
         result = {
             "leader_online": leader is not None,
             "follower_online": follower is not None,
+            "target_angles_deg": [math.degrees(q) for q in target_rad],
             "joint_limit_deg": math.degrees(_ALIGN_START_LIMIT),
             "gripper_limit_pp": _ALIGN_CLOSURE_LIMIT * 100,
         }
+        maximum_opening = 1.0  # Nominal opening until measured feedback is available.
+        if follower is not None:
+            actual_opening = min(1.0, max(0.0, follower[7] / MAX_OPEN_M))
+            maximum_opening = min(1.0, max(0.0, follower[8] / MAX_OPEN_M))
+            result["follower_angles_deg"] = [math.degrees(q) for q in follower[:7]]
+            result["follower_opening"] = actual_opening
+        result["target_opening"] = maximum_opening
         if leader is None:
             return result
+        result["leader_angles_deg"] = [math.degrees(q) for q in leader[:7]]
+        result["leader_opening"] = leader[7]
         target_error = [q - target for q, target in zip(leader[:7], target_rad, strict=True)]
         result["target_joints_deg"] = [math.degrees(q) for q in target_error]
         result["target_joints_aligned"] = [abs(q) <= _ALIGN_START_LIMIT for q in target_error]
         if follower is not None:
-            actual_opening = min(1.0, max(0.0, follower[7] / MAX_OPEN_M))
-            maximum_opening = min(1.0, max(0.0, follower[8] / MAX_OPEN_M))
             result["follower_joints_deg"] = [
                 math.degrees(a - b) for a, b in zip(leader[:7], follower[:7], strict=True)
             ]
             result["follower_gripper_pp"] = (leader[7] - actual_opening) * 100
-        else:
-            maximum_opening = 1.0  # Show the nominal startup opening until feedback is available.
         grip_error = leader[7] - maximum_opening
         result["target_gripper_pp"] = grip_error * 100
         result["target_gripper_aligned"] = abs(grip_error) <= _ALIGN_CLOSURE_LIMIT

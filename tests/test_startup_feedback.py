@@ -14,6 +14,11 @@ def test_startup_distinguishes_present_pose_from_confirmed_target():
     follower = SimpleNamespace(current=lambda: [-0.3, 0, 0, 0, 0, 0, 0, 0.04, 0.08])
     readings = StartupFeedback(leader, follower)
     status = readings.status((-0.48, 0, 0, 0, 0, 0, 0))
+    assert status["leader_angles_deg"][0] == pytest.approx(math.degrees(-1.41))
+    assert status["follower_angles_deg"][0] == pytest.approx(math.degrees(-0.3))
+    assert status["target_angles_deg"][0] == pytest.approx(math.degrees(-0.48))
+    assert status["leader_opening"] == pytest.approx(0.2)
+    assert status["target_opening"] == pytest.approx(0.08 / 0.09)
     assert status["target_joints_deg"][0] == pytest.approx(math.degrees(-0.93))
     assert status["follower_joints_deg"][0] == pytest.approx(math.degrees(-1.11))
     assert status["target_joints_aligned"] == [False, True, True, True, True, True, True]
@@ -21,7 +26,9 @@ def test_startup_distinguishes_present_pose_from_confirmed_target():
     assert status["follower_gripper_pp"] == pytest.approx((0.2 - 0.04 / 0.09) * 100)
     assert not status["target_gripper_aligned"]
     follower.current = lambda: None
-    assert readings.status((0.0,) * 7)["target_gripper_nominal"]
+    missing_follower = readings.status((0.0,) * 7)
+    assert missing_follower["target_gripper_nominal"]
+    assert "follower_angles_deg" not in missing_follower
     leader.current = lambda: None
     missing = readings.status((0.0,) * 7)
     assert not missing["leader_online"] and "target_joints_deg" not in missing
